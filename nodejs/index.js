@@ -891,19 +891,25 @@ function startArgoProxy() {
     const reqPath = (url || '/').split('?')[0];
     return routes.find(r => reqPath === r.path) || routes[0];
   };
-  const rawRequestHead = (req) => {
+  const rawRequestHead = (req, synthesizeHu) => {
     let raw = `${req.method} ${req.url} HTTP/${req.httpVersion}\r\n`;
     for (let i = 0; i + 1 < req.rawHeaders.length; i += 2) {
+      const name = req.rawHeaders[i].toLowerCase();
+      if (synthesizeHu && (name === 'connection' || name === 'upgrade')) continue;
       raw += `${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}\r\n`;
     }
+    if (synthesizeHu) raw += 'Connection: Upgrade\r\nUpgrade: httpupgrade\r\n';
     return raw + '\r\n';
   };
-  const pipeUpgrade = (req, socket, head) => {
+  const pipeUpgrade = (req, socket, head, synthesizeHu) => {
+    socket.pause();
+    socket.removeAllListeners('data');
     const route = pickRoute(req.url);
     const upstream = net.connect(route.port, '127.0.0.1', () => {
-      upstream.write(rawRequestHead(req));
+      upstream.write(rawRequestHead(req, synthesizeHu));
       if (head && head.length) upstream.write(head);
       socket.pipe(upstream);
+      socket.resume();
       upstream.pipe(socket);
     });
     upstream.on('error', () => socket.destroy());
@@ -912,6 +918,12 @@ function startArgoProxy() {
   const server = http.createServer((req, res) => {
     if (req.headers.upgrade) {
       pipeUpgrade(req, req.socket, Buffer.alloc(0));
+      return;
+    }
+    if ((req.url || '/').split('?')[0] === VLESS_HU_PATH) {
+      // Cloudflare strips the httpupgrade Upgrade header before the tunnel
+      // origin; re-add it so the sing-box httpupgrade inbound accepts.
+      pipeUpgrade(req, req.socket, Buffer.alloc(0), true);
       return;
     }
     const route = pickRoute(req.url);
