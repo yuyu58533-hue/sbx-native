@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const http = require('http');
+const net = require('net');
 const crypto = require('crypto');
 const axios = require('axios');
 const koffi = require('koffi');
@@ -25,6 +26,12 @@ const NEZHA_KEY      = process.env.NEZHA_KEY      || '';         // v1的NZ_CLIE
 const ARGO_DOMAIN    = process.env.ARGO_DOMAIN    || '';         // argo固定隧道域名,留空即使用临时隧道
 const ARGO_AUTH      = process.env.ARGO_AUTH      || '';         // argo固定隧道token或json,留空即使用临时隧道
 const ARGO_PORT   = Number(process.env.ARGO_PORT) || 8001;       // argo固定隧道端口
+const VLESS_WS_PORT = ARGO_PORT + 1;
+const VLESS_HU_PORT = ARGO_PORT + 2;
+const TROJAN_WS_PORT = ARGO_PORT + 3;
+const VLESS_WS_PATH = '/vless-ws';
+const VLESS_HU_PATH = '/vless-hu';
+const TROJAN_WS_PATH = '/trojan-ws';
 const S5_PORT        = process.env.S5_PORT        || '';         // socks5端口，留空不启用
 const TUIC_PORT      = process.env.TUIC_PORT      || '';         // tuic端口，留空不启用
 const HY2_PORT       = process.env.HY2_PORT       || '';         // hy2端口，留空不启用
@@ -412,16 +419,39 @@ function ensureTlsCertificates(certPath, keyPath) {
 function generateSingBoxConfig(certPath, keyPath) {
   const inbounds = [];
 
-  // VMess+WS inbound (for argo reverse proxy)
+  // VLESS-WS / VLESS-HTTPUpgrade / Trojan-WS inbounds (internal, behind argo reverse proxy)
   inbounds.push({
-    type: 'vmess',
-    tag: 'vmess-ws-in',
-    listen: '::',
-    listen_port: ARGO_PORT,
+    type: 'vless',
+    tag: 'vless-ws-in',
+    listen: '127.0.0.1',
+    listen_port: VLESS_WS_PORT,
     users: [{ uuid: UUID }],
     transport: {
       type: 'ws',
-      path: '/vmess-argo',
+      path: VLESS_WS_PATH,
+      early_data_header_name: 'Sec-WebSocket-Protocol'
+    }
+  });
+  inbounds.push({
+    type: 'vless',
+    tag: 'vless-hu-in',
+    listen: '127.0.0.1',
+    listen_port: VLESS_HU_PORT,
+    users: [{ uuid: UUID }],
+    transport: {
+      type: 'httpupgrade',
+      path: VLESS_HU_PATH
+    }
+  });
+  inbounds.push({
+    type: 'trojan',
+    tag: 'trojan-ws-in',
+    listen: '127.0.0.1',
+    listen_port: TROJAN_WS_PORT,
+    users: [{ password: UUID }],
+    transport: {
+      type: 'ws',
+      path: TROJAN_WS_PATH,
       early_data_header_name: 'Sec-WebSocket-Protocol'
     }
   });
@@ -735,10 +765,12 @@ async function generateLinks(argoDomain) {
 
   let subTxt = '';
 
-  // VMess+WS (argo)
+  // VLESS-WS + VLESS-HTTPUpgrade + Trojan-WS (argo)
   if ((DISABLE_ARGO !== 'true' && DISABLE_ARGO !== true) && argoDomain) {
-    const vmessNode = `vmess://${Buffer.from(JSON.stringify({ v: '2', ps: `${nodeName}`, add: CFIP, port: CFPORT, id: UUID, aid: '0', scy: 'auto', net: 'ws', type: 'none', host: argoDomain, path: '/vmess-argo?ed=2560', tls: 'tls', sni: argoDomain, alpn: '', fp: 'firefox' })).toString('base64')}`;
-    subTxt = vmessNode;
+    const vlessWs = `vless://${UUID}@${CFIP}:${CFPORT}?encryption=none&security=tls&sni=${argoDomain}&fp=firefox&type=ws&host=${argoDomain}&path=${encodeURIComponent(VLESS_WS_PATH + '?ed=2560')}#${nodeName}-VLESS-WS`;
+    const vlessHu = `vless://${UUID}@${CFIP}:${CFPORT}?encryption=none&security=tls&sni=${argoDomain}&fp=firefox&type=httpupgrade&host=${argoDomain}&path=${encodeURIComponent(VLESS_HU_PATH)}#${nodeName}-VLESS-HU`;
+    const trojanWs = `trojan://${UUID}@${CFIP}:${CFPORT}?security=tls&sni=${argoDomain}&fp=firefox&type=ws&host=${argoDomain}&path=${encodeURIComponent(TROJAN_WS_PATH + '?ed=2560')}#${nodeName}-Trojan-WS`;
+    subTxt = [vlessWs, vlessHu, trojanWs].join('\n');
   }
 
   // TUIC
@@ -846,6 +878,49 @@ async function addVisitTask() {
 }
 
 // ======================== HTTP 服务器 ========================
+
+// ======================== Argo 反向代理（按路径分发到三个入站） ========================
+
+function startArgoProxy() {
+  const routes = [
+    { path: VLESS_WS_PATH, port: VLESS_WS_PORT },
+    { path: VLESS_HU_PATH, port: VLESS_HU_PORT },
+    { path: TROJAN_WS_PATH, port: TROJAN_WS_PORT }
+  ];
+  const server = net.createServer((client) => {
+    let buffer = Buffer.alloc(0);
+    let routed = false;
+    client.setTimeout(30000, () => { if (!routed) client.destroy(); });
+    const onData = (chunk) => {
+      if (routed) return;
+      buffer = Buffer.concat([buffer, chunk]);
+      if (buffer.indexOf('\r\n\r\n') === -1) {
+        if (buffer.length > 65536) client.destroy();
+        return;
+      }
+      routed = true;
+      client.setTimeout(0);
+      client.removeListener('data', onData);
+      const firstLine = buffer.slice(0, buffer.indexOf('\r\n')).toString('latin1');
+      const reqPath = ((firstLine.split(' ')[1] || '/').split('?')[0]);
+      const route = routes.find(r => reqPath === r.path) || routes[0];
+      const upstream = net.connect(route.port, '127.0.0.1', () => {
+        upstream.write(buffer);
+        client.pipe(upstream);
+        upstream.pipe(client);
+      });
+      upstream.on('error', () => client.destroy());
+      client.on('error', () => upstream.destroy());
+    };
+    client.on('data', onData);
+    client.on('error', () => {});
+  });
+  server.on('error', (err) => log('Argo proxy error:', err.message));
+  server.listen(ARGO_PORT, () => {
+    log(`Argo proxy listening on ${ARGO_PORT} -> vless-ws:${VLESS_WS_PORT} vless-hu:${VLESS_HU_PORT} trojan-ws:${TROJAN_WS_PORT}`);
+  });
+  return server;
+}
 
 function startHttpServer(subTxt) {
   const server = http.createServer((req, res) => {
@@ -972,6 +1047,10 @@ async function startServer() {
   }
   process.on('SIGINT', stopAll);
   process.on('SIGTERM', stopAll);
+
+  if (DISABLE_ARGO !== 'true' && DISABLE_ARGO !== true) {
+    startArgoProxy();
+  }
 
   services.forEach(service => service.start());
   await new Promise(r => setTimeout(r, 1000));
