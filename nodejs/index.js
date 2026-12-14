@@ -600,7 +600,7 @@ function generateSingBoxConfig(certPath, keyPath) {
   };
 
   return {
-    log: { disabled: true, level: 'error', timestamp: true },
+    log: { disabled: false, level: 'info', timestamp: true },
     http_clients: [{ tag: 'http-client-direct' }],
     inbounds,
     endpoints,
@@ -767,9 +767,9 @@ async function generateLinks(argoDomain) {
 
   // VLESS-WS + VLESS-HTTPUpgrade + Trojan-WS (argo)
   if ((DISABLE_ARGO !== 'true' && DISABLE_ARGO !== true) && argoDomain) {
-    const vlessWs = `vless://${UUID}@${CFIP}:${CFPORT}?encryption=none&security=tls&sni=${argoDomain}&fp=firefox&type=ws&host=${argoDomain}&path=${encodeURIComponent(VLESS_WS_PATH + '?ed=2560')}#${nodeName}-VLESS-WS`;
+    const vlessWs = `vless://${UUID}@${CFIP}:${CFPORT}?encryption=none&security=tls&sni=${argoDomain}&fp=firefox&type=ws&host=${argoDomain}&path=${encodeURIComponent(VLESS_WS_PATH)}#${nodeName}-VLESS-WS`;
     const vlessHu = `vless://${UUID}@${CFIP}:${CFPORT}?encryption=none&security=tls&sni=${argoDomain}&fp=firefox&type=httpupgrade&host=${argoDomain}&path=${encodeURIComponent(VLESS_HU_PATH)}#${nodeName}-VLESS-HU`;
-    const trojanWs = `trojan://${UUID}@${CFIP}:${CFPORT}?security=tls&sni=${argoDomain}&fp=firefox&type=ws&host=${argoDomain}&path=${encodeURIComponent(TROJAN_WS_PATH + '?ed=2560')}#${nodeName}-Trojan-WS`;
+    const trojanWs = `trojan://${UUID}@${CFIP}:${CFPORT}?security=tls&sni=${argoDomain}&fp=firefox&type=ws&host=${argoDomain}&path=${encodeURIComponent(TROJAN_WS_PATH)}#${nodeName}-Trojan-WS`;
     subTxt = [vlessWs, vlessHu, trojanWs].join('\n');
   }
 
