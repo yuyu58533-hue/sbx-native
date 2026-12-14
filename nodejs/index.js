@@ -898,7 +898,7 @@ function startArgoProxy() {
       if (synthesizeHu && (name === 'connection' || name === 'upgrade' || name.startsWith('sec-websocket-'))) continue;
       raw += `${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}\r\n`;
     }
-    if (synthesizeHu) raw += 'Connection: Upgrade\r\nUpgrade: httpupgrade\r\n';
+    if (synthesizeHu) raw += 'Connection: Upgrade\r\nUpgrade: websocket\r\n';
     return raw + '\r\n';
   };
   const pipeUpgrade = (req, socket, head, synthesizeHu) => {
