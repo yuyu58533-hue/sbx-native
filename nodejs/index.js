@@ -37,13 +37,16 @@ const TUIC_PORT      = process.env.TUIC_PORT      || '';         // tuic端口�
 const HY2_PORT       = process.env.HY2_PORT       || '';         // hy2端口，留空不启用
 const ANYTLS_PORT    = process.env.ANYTLS_PORT    || '';         // AnyTLS端口，留空不启用
 const REALITY_PORT   = process.env.REALITY_PORT   || '';         // reality端口，留空不启用
-const CFIP           = process.env.CFIP           || 'saas.sin.fan'; // 优选域名或优选IP
+const DOMAIN         = process.env.DOMAIN         || '';         // 平台分配的公网域名,填写后走直连模式,不用 Argo 隧道
+const CFIP           = process.env.CFIP           || DOMAIN || 'saas.sin.fan'; // 优选域名或优选IP
 const CFPORT         = Number(process.env.CFPORT) || 443;        // 优选域名或优选IP对应端口
 const PORT           = Number(process.env.PORT)   || 3000;       // http订阅端口
 const NAME           = process.env.NAME           || '';         // 节点名称
 const CHAT_ID        = process.env.CHAT_ID        || '';         // Telegram chat_id，两个变量不全不推送
 const BOT_TOKEN      = process.env.BOT_TOKEN      || '';         // Telegram bot_token，两个变量不全不推送
 const DISABLE_ARGO   = process.env.DISABLE_ARGO   || false;      // 设置为true时禁用argo
+const argoEnabled = () => !DOMAIN && DISABLE_ARGO !== 'true' && DISABLE_ARGO !== true; // DOMAIN 直连模式下禁用 Argo
+let subContent = ''; // 订阅内容,直连模式下由代理服务器直接提供
 const SHOW_LOG       = !['false', 'disable', 'no'].includes((process.env.SHOW_LOG || 'true').toLowerCase()); // 是否显示日志输出，true/yes显示，false/disable/no屏蔽，默认显示
 // ==============================================================
 
@@ -159,8 +162,8 @@ function deleteNodes() {
 // ======================== Argo 隧道配置 ========================
 
 function argoType() {
-  if (DISABLE_ARGO === 'true' || DISABLE_ARGO === true) {
-    log("DISABLE_ARGO is set to true, disable argo tunnel");
+  if (!argoEnabled()) {
+    log(DOMAIN ? "DOMAIN is set, direct mode, disable argo tunnel" : "DISABLE_ARGO is set to true, disable argo tunnel");
     return;
   }
   if (!ARGO_AUTH || !ARGO_DOMAIN) {
@@ -640,7 +643,7 @@ uuid: ${UUID}`;
 // ======================== Cloudflared Payload ========================
 
 function cloudflaredPayload() {
-  if (DISABLE_ARGO === 'true' || DISABLE_ARGO === true) return null;
+  if (!argoEnabled()) return null;
   if (ARGO_AUTH && ARGO_DOMAIN) {
     if (ARGO_AUTH.match(/^[A-Z0-9a-z=]{120,250}$/)) {
       return JSON.stringify({
@@ -693,7 +696,8 @@ function waitForQuickTunnelDomain(logPath, timeoutMs) {
 }
 
 async function extractDomain() {
-  if (DISABLE_ARGO === 'true' || DISABLE_ARGO === true) return null;
+  if (DOMAIN) { log('DOMAIN:', DOMAIN); return DOMAIN; }
+  if (!argoEnabled()) return null;
   if (ARGO_AUTH && ARGO_DOMAIN) {
     log('ARGO_DOMAIN:', ARGO_DOMAIN);
     return ARGO_DOMAIN;
@@ -766,7 +770,7 @@ async function generateLinks(argoDomain) {
   let subTxt = '';
 
   // VLESS-WS + VLESS-HTTPUpgrade + Trojan-WS (argo)
-  if ((DISABLE_ARGO !== 'true' && DISABLE_ARGO !== true) && argoDomain) {
+  if (argoDomain) {
     const vlessWs = `vless://${UUID}@${CFIP}:${CFPORT}?encryption=none&security=tls&sni=${argoDomain}&fp=firefox&type=ws&host=${argoDomain}&path=${encodeURIComponent(VLESS_WS_PATH)}#${nodeName}-VLESS-WS`;
     const vlessHu = `vless://${UUID}@${CFIP}:${CFPORT}?encryption=none&security=tls&sni=${argoDomain}&fp=firefox&type=httpupgrade&host=${argoDomain}&path=${encodeURIComponent(VLESS_HU_PATH)}#${nodeName}-VLESS-HU`;
     const trojanWs = `trojan://${UUID}@${CFIP}:${CFPORT}?security=tls&sni=${argoDomain}&fp=firefox&type=ws&host=${argoDomain}&path=${encodeURIComponent(TROJAN_WS_PATH)}#${nodeName}-Trojan-WS`;
@@ -917,6 +921,17 @@ function startArgoProxy() {
     socket.on('error', () => upstream.destroy());
   };
   const server = http.createServer((req, res) => {
+    const reqPath = (req.url || '/').split('?')[0];
+    if (req.method === 'GET' && (reqPath === '/' || reqPath === subscribePath)) {
+      if (reqPath === subscribePath) {
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.end(Buffer.from(subContent).toString('base64'));
+      } else {
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.end(`Hello world!<br><br>You can access /${SUB_PATH}(Default: /sub) get your nodes!`);
+      }
+      return;
+    }
     if (req.headers.upgrade) {
       pipeUpgrade(req, req.socket, Buffer.alloc(0));
       return;
@@ -956,8 +971,9 @@ function startArgoProxy() {
   });
   server.on('upgrade', pipeUpgrade);
   server.on('error', (err) => log('Argo proxy error:', err.message));
-  server.listen(ARGO_PORT, () => {
-    log(`Argo proxy listening on ${ARGO_PORT} -> vless-ws:${VLESS_WS_PORT} vless-hu:${VLESS_HU_PORT} trojan-ws:${TROJAN_WS_PORT}`);
+  const listenPort = DOMAIN ? PORT : ARGO_PORT;
+  server.listen(listenPort, () => {
+    log(`Argo proxy listening on ${listenPort} -> vless-ws:${VLESS_WS_PORT} vless-hu:${VLESS_HU_PORT} trojan-ws:${TROJAN_WS_PORT}`);
   });
   return server;
 }
@@ -1022,7 +1038,7 @@ async function startServer() {
   let cloudflaredLib = null;
   let nezhaLib = null;
 
-  if (DISABLE_ARGO !== 'true' && DISABLE_ARGO !== true) {
+  if (argoEnabled()) {
     cloudflaredLib = await downloadLibrary(`${baseUrl}/bot.so`, 'bot.so');
   }
 
@@ -1088,7 +1104,7 @@ async function startServer() {
   process.on('SIGINT', stopAll);
   process.on('SIGTERM', stopAll);
 
-  if (DISABLE_ARGO !== 'true' && DISABLE_ARGO !== true) {
+  if (argoEnabled() || DOMAIN) {
     startArgoProxy();
   }
 
@@ -1104,9 +1120,10 @@ async function startServer() {
 
   // 11. 生成节点链接
   const subTxt = await generateLinks(argoDomain);
+  subContent = subTxt;
 
-  // 12. 启动 HTTP 服务器
-  startHttpServer(subTxt);
+  // 12. 启动 HTTP 服务器(直连模式下订阅由代理服务器提供)
+  if (!DOMAIN) startHttpServer(subTxt);
 
   // 13. Telegram 推送 + 节点上传 + 自动保活
   await sendTelegram();
