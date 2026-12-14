@@ -887,34 +887,61 @@ function startArgoProxy() {
     { path: VLESS_HU_PATH, port: VLESS_HU_PORT },
     { path: TROJAN_WS_PATH, port: TROJAN_WS_PORT }
   ];
-  const server = net.createServer((client) => {
-    let buffer = Buffer.alloc(0);
-    let routed = false;
-    client.setTimeout(30000, () => { if (!routed) client.destroy(); });
-    const onData = (chunk) => {
-      if (routed) return;
-      buffer = Buffer.concat([buffer, chunk]);
-      if (buffer.indexOf('\r\n\r\n') === -1) {
-        if (buffer.length > 65536) client.destroy();
-        return;
+  const pickRoute = (url) => {
+    const reqPath = (url || '/').split('?')[0];
+    return routes.find(r => reqPath === r.path) || routes[0];
+  };
+  const rawRequestHead = (req) => {
+    let raw = `${req.method} ${req.url} HTTP/${req.httpVersion}\r\n`;
+    for (let i = 0; i + 1 < req.rawHeaders.length; i += 2) {
+      raw += `${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}\r\n`;
+    }
+    return raw + '\r\n';
+  };
+  const pipeUpgrade = (req, socket, head) => {
+    const route = pickRoute(req.url);
+    const upstream = net.connect(route.port, '127.0.0.1', () => {
+      upstream.write(rawRequestHead(req));
+      if (head && head.length) upstream.write(head);
+      socket.pipe(upstream);
+      upstream.pipe(socket);
+    });
+    upstream.on('error', () => socket.destroy());
+    socket.on('error', () => upstream.destroy());
+  };
+  const server = http.createServer((req, res) => {
+    if (req.headers.upgrade) {
+      pipeUpgrade(req, req.socket, Buffer.alloc(0));
+      return;
+    }
+    const route = pickRoute(req.url);
+    const upstreamReq = http.request({
+      host: '127.0.0.1',
+      port: route.port,
+      method: req.method,
+      path: req.url,
+      headers: req.headers
+    }, (upstreamRes) => {
+      res.writeHead(upstreamRes.statusCode, upstreamRes.headers);
+      upstreamRes.pipe(res);
+    });
+    upstreamReq.on('upgrade', (upstreamRes, upstreamSocket, upstreamHead) => {
+      let raw = `HTTP/${upstreamRes.httpVersion} ${upstreamRes.statusCode} ${upstreamRes.statusMessage}\r\n`;
+      for (let i = 0; i + 1 < upstreamRes.rawHeaders.length; i += 2) {
+        raw += `${upstreamRes.rawHeaders[i]}: ${upstreamRes.rawHeaders[i + 1]}\r\n`;
       }
-      routed = true;
-      client.setTimeout(0);
-      client.removeListener('data', onData);
-      const firstLine = buffer.slice(0, buffer.indexOf('\r\n')).toString('latin1');
-      const reqPath = ((firstLine.split(' ')[1] || '/').split('?')[0]);
-      const route = routes.find(r => reqPath === r.path) || routes[0];
-      const upstream = net.connect(route.port, '127.0.0.1', () => {
-        upstream.write(buffer);
-        client.pipe(upstream);
-        upstream.pipe(client);
-      });
-      upstream.on('error', () => client.destroy());
-      client.on('error', () => upstream.destroy());
-    };
-    client.on('data', onData);
-    client.on('error', () => {});
+      res.socket.write(raw + '\r\n');
+      if (upstreamHead && upstreamHead.length) res.socket.write(upstreamHead);
+      res.socket.pipe(upstreamSocket);
+      upstreamSocket.pipe(res.socket);
+    });
+    upstreamReq.on('error', () => {
+      if (!res.headersSent) res.writeHead(502);
+      res.end();
+    });
+    req.pipe(upstreamReq);
   });
+  server.on('upgrade', pipeUpgrade);
   server.on('error', (err) => log('Argo proxy error:', err.message));
   server.listen(ARGO_PORT, () => {
     log(`Argo proxy listening on ${ARGO_PORT} -> vless-ws:${VLESS_WS_PORT} vless-hu:${VLESS_HU_PORT} trojan-ws:${TROJAN_WS_PORT}`);
