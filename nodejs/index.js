@@ -895,7 +895,7 @@ function startArgoProxy() {
     let raw = `${req.method} ${req.url} HTTP/${req.httpVersion}\r\n`;
     for (let i = 0; i + 1 < req.rawHeaders.length; i += 2) {
       const name = req.rawHeaders[i].toLowerCase();
-      if (synthesizeHu && (name === 'connection' || name === 'upgrade')) continue;
+      if (synthesizeHu && (name === 'connection' || name === 'upgrade' || name.startsWith('sec-websocket-'))) continue;
       raw += `${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}\r\n`;
     }
     if (synthesizeHu) raw += 'Connection: Upgrade\r\nUpgrade: httpupgrade\r\n';
@@ -905,6 +905,7 @@ function startArgoProxy() {
     socket.pause();
     socket.removeAllListeners('data');
     const route = pickRoute(req.url);
+    if (route.path === VLESS_HU_PATH) synthesizeHu = true;
     const upstream = net.connect(route.port, '127.0.0.1', () => {
       upstream.write(rawRequestHead(req, synthesizeHu));
       if (head && head.length) upstream.write(head);
